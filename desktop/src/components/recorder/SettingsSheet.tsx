@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { open } from "@tauri-apps/plugin-shell";
 import { useTranslations } from "use-intl";
 import {
@@ -8,6 +8,7 @@ import {
   getRecorderShortcuts,
   setClipboardHistoryEnabled,
   setLaunchAtLogin,
+  setLocalRetentionDays,
   type AudioDeviceDto,
   type AudioOptionsDto,
   type CameraLookDto,
@@ -35,8 +36,9 @@ import { ShortcutsEditor } from "./ShortcutsEditor";
 import { TranscriptionDictionary } from "./TranscriptionDictionary";
 import { TranscriptCleanup } from "./TranscriptCleanup";
 import { TranscriptionSettings } from "./TranscriptionSettings";
+import { OwnKeyTranscription } from "./OwnKeyTranscription";
 import { WindowCaptureChoice } from "./WindowCaptureChoice";
-import { Icon, InlineSelect, PrimaryButton, ScreenHeader, SectionTitle, SettingRow, Switch, Tabs, type IconName } from "./ui";
+import { Icon, InlineSelect, PrimaryButton, SectionTitle, SettingRow, Switch, tabKeyTarget, type IconName } from "./ui";
 
 export type SettingsTab = "enhance" | "video" | "transcription" | "preferences" | "shortcuts";
 
@@ -84,16 +86,11 @@ export function settingsTabOrDefault(tab: string | null | undefined): SettingsTa
 }
 
 export interface SettingsSheetProps {
-  onBack: () => void;
+  /** The tab shown first when `tab` is not controlled. */
   initialTab?: SettingsTab;
-  /** "sheet" is the popover's compact Settings; "window" is the full
-   *  Settings window: a sidebar of the same tabs and a roomier pane. */
-  layout?: "sheet" | "window";
   /** Controlled tab, for the window (Rust can ask it to show a tab). */
   tab?: SettingsTab;
   onTabChange?: (tab: SettingsTab) => void;
-  /** The sheet's "Open full settings" control, given the tab on screen. */
-  onOpenWindow?: (tab: SettingsTab) => void;
   user: DesktopUser | null;
   version: string | null;
   // Enhance
@@ -157,18 +154,16 @@ export interface SettingsSheetProps {
 }
 
 /**
- * Settings in five tabs (four in Clipy Local): Enhance,
- * Video & audio, Transcription, Preferences and Shortcuts. The popover shows
- * them as a sheet; the full Settings window (`routes/SettingsWindow.tsx`)
- * renders this same component with `layout="window"`, so both show the same
- * controls wired to the same handlers.
+ * Settings in five tabs (four in Clipy Local): Enhance, Video & audio,
+ * Transcription, Preferences and Shortcuts, shown in the Settings window
+ * (`routes/SettingsWindow.tsx`) with the tabs as a sidebar. It is the only
+ * place Settings appears: every Settings button in the popover opens that
+ * window (the popover's compact sheet is gone).
  */
-/** Same as RETENTION_DAYS in LocalModePanel: how long unkept local recordings stay. */
-const LOCAL_RETENTION_DAYS = 14;
-
 export function SettingsSheet(p: SettingsSheetProps) {
   const t = useTranslations("desktop.settings");
   const language = useLanguageChoice();
+  const panelId = useId();
   const [ownTab, setOwnTab] = useState<SettingsTab>(settingsTabOrDefault(p.initialTab));
   const tab = p.tab ? settingsTabOrDefault(p.tab) : ownTab;
   const setTab = (next: SettingsTab) => {
@@ -180,6 +175,9 @@ export function SettingsSheet(p: SettingsSheetProps) {
   const [saving, setSaving] = useState<string | null>(null);
   const [clipboardHistory, setClipboardHistory] = useState<boolean | null>(null);
   const [clipboardError, setClipboardError] = useState<string | null>(null);
+  // Rust owns the retention period: null until the first listing reports it.
+  const [retentionDays, setRetentionDays] = useState<number | null>(null);
+  const [retentionError, setRetentionError] = useState<string | null>(null);
   // An action that failed (opening a page, the camera look, a switch). Shown
   // at the top of the pane, where it is seen from anywhere in a tab and in
   // the Settings window, which cannot see the popover's error line.
@@ -259,6 +257,19 @@ export function SettingsSheet(p: SettingsSheetProps) {
       window.removeEventListener("focus", refresh);
     };
   }, []);
+
+  const chooseRetention = async (days: number) => {
+    setSaving("retention");
+    setRetentionError(null);
+    try {
+      await setLocalRetentionDays(days);
+      setRetentionDays(days);
+    } catch (err) {
+      setRetentionError(String(err));
+    } finally {
+      setSaving(null);
+    }
+  };
 
   const guarded = async (key: string, action: () => Promise<void>) => {
     setSaving(key);
@@ -385,7 +396,7 @@ export function SettingsSheet(p: SettingsSheetProps) {
               trailing={
                 <Switch
                   checked={p.persistWebcamPosition}
-                  disabled={saving === "bubble-position"}
+                  busy={saving === "bubble-position"}
                   onChange={(v) => void guarded("bubble-position", () => p.onPersistWebcamPosition(v))}
                   label={t("persistBubble.title")}
                 />
@@ -454,6 +465,7 @@ export function SettingsSheet(p: SettingsSheetProps) {
         {tab === "transcription" && HAS_TRANSCRIPTION_TAB && (
           <div key="transcription" className="clipy-fade-in pb-4">
             <TranscriptionSettings heading={t("transcriptionTab.modelTitle")} />
+            <OwnKeyTranscription />
             <SectionTitle>{t("transcriptionTab.wordsTitle")}</SectionTitle>
             <TranscriptCleanup />
             <TranscriptionDictionary />
@@ -463,7 +475,12 @@ export function SettingsSheet(p: SettingsSheetProps) {
         {tab === "shortcuts" && (
           <div key="shortcuts" className="clipy-fade-in pb-4">
             <p className="px-5 pb-1 pt-4 text-[12px] leading-snug text-ink-secondary">{t("shortcutsHint")}</p>
-            <ShortcutsEditor stopHotkey={p.hotkey} onStopHotkeyChange={p.onHotkeyChange} onChange={onShortcutsChange} />
+            <ShortcutsEditor
+              stopHotkey={p.hotkey}
+              onStopHotkeyChange={p.onHotkeyChange}
+              onChange={onShortcutsChange}
+              clipboardHistoryEnabled={clipboardHistory}
+            />
           </div>
         )}
 
@@ -536,7 +553,8 @@ export function SettingsSheet(p: SettingsSheetProps) {
                 trailing={
                   <Switch
                     checked={loginItem === "enabled" || loginItem === "requiresApproval"}
-                    disabled={loginItem === null || loginItem === "unavailable" || saving === "login"}
+                    disabled={loginItem === null || loginItem === "unavailable"}
+                    busy={saving === "login"}
                     onChange={(v) => void guarded("login", async () => setLoginItem(await setLaunchAtLogin(v)))}
                     label={t("launchAtLogin.title")}
                   />
@@ -546,9 +564,9 @@ export function SettingsSheet(p: SettingsSheetProps) {
             <SettingRow
               title={t("showInDock.title")}
               subtitle={t("showInDock.subtitle")}
-              trailing={<Switch checked={p.showInDock} disabled={saving === "dock"} onChange={(v) => void guarded("dock", () => p.onShowInDock(v))} label={t("showInDock.title")} />}
+              trailing={<Switch checked={p.showInDock} busy={saving === "dock"} onChange={(v) => void guarded("dock", () => p.onShowInDock(v))} label={t("showInDock.title")} />}
             />
-            {loginItemError && <p className="px-5 pt-2 text-[12px] text-flash-600">{loginItemError}</p>}
+            {loginItemError && <p role="alert" className="px-5 pt-2 text-[12px] text-flash-600">{loginItemError}</p>}
 
             <SectionTitle>{t("sections.recording")}</SectionTitle>
             <SettingRow
@@ -557,7 +575,7 @@ export function SettingsSheet(p: SettingsSheetProps) {
               trailing={
                 <Switch
                   checked={p.showRecordingControls}
-                  disabled={saving === "controls"}
+                  busy={saving === "controls"}
                   onChange={(v) => void guarded("controls", () => p.onShowRecordingControls(v))}
                   label={t("recordingControls.title")}
                 />
@@ -571,7 +589,7 @@ export function SettingsSheet(p: SettingsSheetProps) {
               trailing={
                 <Switch
                   checked={p.screenshotEditor}
-                  disabled={saving === "screenshot-editor"}
+                  busy={saving === "screenshot-editor"}
                   onChange={(v) => void guarded("screenshot-editor", () => p.onScreenshotEditor(v))}
                   label={t("annotate.title")}
                 />
@@ -585,7 +603,8 @@ export function SettingsSheet(p: SettingsSheetProps) {
               trailing={
                 <Switch
                   checked={clipboardHistory ?? false}
-                  disabled={clipboardHistory === null || saving === "clipboard"}
+                  disabled={clipboardHistory === null}
+                  busy={saving === "clipboard"}
                   onChange={(v) => void toggleClipboardHistory(v)}
                   label={t("clipboardHistory")}
                 />
@@ -596,7 +615,7 @@ export function SettingsSheet(p: SettingsSheetProps) {
                 {t("clipboardClash", { app: clipboardClash, hotkey: formatHotkey(clipboardKey.hotkey) })}
               </p>
             )}
-            {clipboardError && <p className="px-5 pt-2 text-[12px] text-flash-600">{clipboardError}</p>}
+            {clipboardError && <p role="alert" className="px-5 pt-2 text-[12px] text-flash-600">{clipboardError}</p>}
 
 
             <SectionTitle>{t("sections.recordingsOnDevice", { device: deviceName })}</SectionTitle>
@@ -605,26 +624,46 @@ export function SettingsSheet(p: SettingsSheetProps) {
                 <Icon name="info" size={18} />
               </span>
               <p className="text-[12px] leading-snug text-ink-secondary">
-                {LOCAL_EDITION
-                  ? `Local recordings and their AREC context stay in Clipy's folder on this ${deviceName} and clear after ${LOCAL_RETENTION_DAYS} days unless kept.`
-                  : t("localInfo", { device: deviceName, days: LOCAL_RETENTION_DAYS })}
+                {retentionDays !== null && (retentionDays === 0
+                  ? t(LOCAL_EDITION ? "localEditionInfoNever" : "localInfoNever", { device: deviceName })
+                  : t(LOCAL_EDITION ? "localEditionInfo" : "localInfo", { device: deviceName, days: retentionDays }))}
                 {!LOCAL_EDITION && isWindows && ` ${t("localInfoWindows")}`}
               </p>
             </div>
+            {retentionDays !== null && (
+              <SettingRow
+                title={t("retention.title")}
+                subtitle={t("retention.subtitle")}
+                trailing={
+                  <InlineSelect<string>
+                    ariaLabel={t("retention.title")}
+                    value={String(retentionDays)}
+                    onChange={(v) => {
+                      if (saving !== "retention") void chooseRetention(Number(v));
+                    }}
+                    items={[
+                      ...[7, 14, 30].map((days) => ({ value: String(days), label: t("retention.days", { days }) })),
+                      { value: "0", label: t("retention.never") },
+                    ]}
+                  />
+                }
+              />
+            )}
+            {retentionError && <p role="alert" className="px-5 pt-2 text-[12px] text-flash-600">{retentionError}</p>}
             <SettingRow
               title={t("openArec.title")}
               subtitle={t("openArec.subtitle")}
               trailing={
                 <Switch
                   checked={p.openLocalArec}
-                  disabled={saving === "arec"}
+                  busy={saving === "arec"}
                   onChange={(v) => void guarded("arec", () => p.onOpenLocalArec(v))}
                   label={t("openArec.title")}
                 />
               }
             />
             <div className="[&>section]:mx-5 [&>section]:mt-0">
-              <LocalModePanel signedIn={LOCAL_EDITION || Boolean(p.user)} />
+              <LocalModePanel signedIn={LOCAL_EDITION || Boolean(p.user)} onRetentionDays={setRetentionDays} />
             </div>
 
             {LOCAL_EDITION ? <LocalPreferences version={p.version} onWhatsNew={() => void showWhatsNewWindow().catch(() => {})} /> : <SectionTitle>{t("sections.clipy")}</SectionTitle>}
@@ -661,33 +700,7 @@ export function SettingsSheet(p: SettingsSheetProps) {
     </>
   );
 
-  if (p.layout === "window") {
-    return <SettingsWindowLayout title={t("title")} tabs={tabs} tab={tab} onTab={setTab} body={body} />;
-  }
-
-  return (
-    <div className="clipy-sheet">
-      <ScreenHeader
-        title={t("title")}
-        onBack={p.onBack}
-        trailing={
-          p.onOpenWindow && (
-            <button
-              type="button"
-              onClick={() => p.onOpenWindow?.(tab)}
-              title={t("openWindowHint")}
-              className="flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[12px] font-semibold text-sheet-link hover:bg-row"
-            >
-              <Icon name="expand" size={14} />
-              {t("openWindow")}
-            </button>
-          )
-        }
-      />
-      <Tabs tabs={tabs} value={tab} onChange={setTab} />
-      <div className="clipy-scroll">{body}</div>
-    </div>
-  );
+  return <SettingsWindowLayout title={t("title")} tabs={tabs} tab={tab} onTab={setTab} body={body} panelId={panelId} />;
 }
 
 /**
@@ -702,16 +715,19 @@ function SettingsWindowLayout({
   tab,
   onTab,
   body,
+  panelId,
 }: {
   title: string;
   tabs: Array<{ value: SettingsTab; label: string }>;
   tab: SettingsTab;
   onTab: (tab: SettingsTab) => void;
   body: ReactNode;
+  panelId: string;
 }) {
+  const buttons = useRef<Array<HTMLButtonElement | null>>([]);
   const current = tabs.find((item) => item.value === tab)?.label ?? title;
   return (
-    <main className="flex h-screen w-screen overflow-hidden bg-surface text-ink-text">
+    <main className="clipy-settings flex h-screen w-screen overflow-hidden bg-surface text-ink-text">
       <nav
         data-tauri-drag-region
         aria-label={title}
@@ -720,14 +736,27 @@ function SettingsWindowLayout({
         <p data-tauri-drag-region className="mb-3 px-2.5 text-[11px] font-semibold uppercase tracking-[0.12em] text-ink-muted">
           {title}
         </p>
-        <div className="flex flex-col gap-0.5" role="tablist" aria-orientation="vertical">
-          {tabs.map((item) => {
+        <div className="flex flex-col gap-0.5" role="tablist" aria-label={title} aria-orientation="vertical">
+          {tabs.map((item, i) => {
             const active = item.value === tab;
             return (
               <button
                 key={item.value}
+                ref={(el) => {
+                  buttons.current[i] = el;
+                }}
                 type="button"
                 role="tab"
+                id={`${panelId}-${item.value}`}
+                aria-controls={panelId}
+                tabIndex={active ? 0 : -1}
+                onKeyDown={(event) => {
+                  const next = tabKeyTarget(event.key, i, tabs.length, "vertical");
+                  if (next === null) return;
+                  event.preventDefault();
+                  buttons.current[next]?.focus();
+                  onTab(tabs[next].value);
+                }}
                 aria-selected={active}
                 onClick={() => onTab(item.value)}
                 className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13.5px] transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-flash-500/50 ${
@@ -749,7 +778,7 @@ function SettingsWindowLayout({
             {current}
           </h1>
         </header>
-        <div className="clipy-scroll">
+        <div id={panelId} role="tabpanel" aria-labelledby={`${panelId}-${tab}`} className="clipy-scroll">
           <div className="mx-auto w-full max-w-[680px] px-3 pb-8">{body}</div>
         </div>
       </section>

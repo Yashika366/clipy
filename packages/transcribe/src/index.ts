@@ -31,13 +31,15 @@ export type {
   TranscriptGap,
   TranscriptionConfig,
   TranscriptSegment,
+  TranscriptWord,
 } from "./types.js";
 export { extractAudio, NoAudioTrackError } from "./audio.js";
 export { defaultModelDir, downloadModel, LOCAL_MODELS, modelStatus, ChecksumError, DownloadTooLargeError, ModelWriteError, type LocalModel, type ModelFile } from "./models.js";
 export { ModelNotInstalledError, resolveThreads } from "./local.js";
 export { ProviderError } from "./providers/http.js";
+export { toSrt, toVtt } from "./subtitles.js";
 
-const DIARIZE_PROVIDERS = new Set(["deepgram", "assemblyai"]);
+const DIARIZE_PROVIDERS = new Set(["deepgram", "assemblyai", "revai"]);
 
 /** Transcribe a video or audio file. The audio is extracted to a temporary folder that is always removed. */
 export async function transcribe(inputPath: string, config: TranscriptionConfig, options: TranscribeOptions = {}): Promise<TranscribeResult> {
@@ -88,10 +90,15 @@ function wholeFileGap(totalMs: number, reason: string): TranscriptGap[] {
   return totalMs > 0 ? [{ startMs: 0, endMs: totalMs, reason }] : [];
 }
 
+type EngineKind = Exclude<TranscriptionConfig, { kind: "none" }>["kind"];
+
+/** Every kind runEngine handles. Named in the error when an unknown kind arrives. */
+const ENGINE_KINDS: readonly EngineKind[] = ["local", "openai-compatible", "deepgram", "assemblyai", "elevenlabs", "gemini", "revai"];
+
 function runEngine(input: AudioInput, config: Exclude<TranscriptionConfig, { kind: "none" }>, options: TranscribeOptions): Promise<EngineOutput> {
   switch (config.kind) {
     case "local":
-      return transcribeLocal(input, config.model, options.modelDir, options.speechEngine, options.threads);
+      return transcribeLocal(input, config.model, options.modelDir, options.speechEngine, options.threads, config.language);
     case "openai-compatible":
       return transcribeOpenAICompatible(input, config);
     case "deepgram":
@@ -103,10 +110,10 @@ function runEngine(input: AudioInput, config: Exclude<TranscriptionConfig, { kin
     case "gemini":
       return transcribeGemini(input, config);
     case "revai":
-      return transcribeRevAI(input, config);
+      return transcribeRevAI(input, { ...config, diarize: options.diarize });
     default: {
       const kind = (config as { kind?: unknown }).kind;
-      throw new Error(`Unknown transcription kind "${String(kind)}"`);
+      throw new Error(`Unknown transcription kind "${String(kind)}". Available kinds: ${ENGINE_KINDS.join(", ")}`);
     }
   }
 }

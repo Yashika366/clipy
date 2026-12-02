@@ -2,9 +2,10 @@
 import { z } from "zod";
 import { readFile } from "node:fs/promises";
 import { throwIfAborted } from "../audio.js";
-import { groupWordsIntoSegments, toTimeline, type TimedWord } from "../chunking.js";
-import type { AudioInput, EngineOutput } from "./common.js";
-import { joinUrl, ProviderError, requestJson, sleep } from "./http.js";
+import { groupWordsForLanguage, toTimeline, type TimedWord } from "../chunking.js";
+import type { HostedProviderConfig } from "../types.js";
+import { languageCode, speakerField, type AudioInput, type EngineOutput } from "./common.js";
+import { joinUrl, ProviderError, requestJson, sleep, tryPollJson } from "./http.js";
 
 export const REVAI_BASE_URL = "https://api.rev.ai";
 
@@ -15,8 +16,30 @@ const Job = z
     id: z.string().min(1),
     status: z.string(),
     language: z.string().nullish(),
+    failure: z.unknown().optional(),
   })
   .passthrough();
+
+/**
+ * Rev.ai's `failure` is one of a fixed set of codes, so a known one can be
+ * turned into advice without echoing the provider. `failure_detail` is free
+ * text and is never used.
+ */
+const FAILURE_MESSAGES: Record<string, string> = {
+  download_failure: "the provider could not read the uploaded audio",
+  invalid_media: "the audio format is not supported",
+  empty_media: "the recording has no audio",
+  duration_exceeded: "the recording is longer than the provider accepts",
+  duration_too_short: "the recording is shorter than the provider accepts",
+  insufficient_balance: "the account is out of credit",
+  invoicing_limit_exceeded: "the account has reached its invoicing limit",
+  custom_vocabulary: "the provider rejected the custom vocabulary",
+};
+
+export function revaiFailureMessage(failure: unknown): string {
+  const known = typeof failure === "string" && Object.hasOwn(FAILURE_MESSAGES, failure) ? FAILURE_MESSAGES[failure] : undefined;
+  return known ?? "the provider reported an error for this audio";
+}
 
 const TranscriptElement = z
   .object({
@@ -33,6 +56,7 @@ const Transcript = z
       .array(
         z
           .object({
+            speaker: z.union([z.string(), z.number()]).nullish(),
             elements: z.array(TranscriptElement).optional(),
           })
           .passthrough(),
@@ -47,7 +71,7 @@ export interface RevAILimits {
   timeoutMs?: number;
 }
 
-function extractWords(monologues: z.infer<typeof Transcript>["monologues"]): TimedWord[] {
+function extractWords(monologues: z.infer<typeof Transcript>["monologues"], diarize = false): TimedWord[] {
   const words: TimedWord[] = [];
   for (const monologue of monologues ?? []) {
     for (const el of monologue.elements ?? []) {
@@ -61,7 +85,7 @@ function extractWords(monologues: z.infer<typeof Transcript>["monologues"]): Tim
           Number.isFinite(el.end_ts)
         ) {
           const start = Math.max(0, el.ts);
-          words.push({ start, end: Math.max(el.end_ts, start), text: el.value });
+          words.push({ start, end: Math.max(el.end_ts, start), text: el.value, ...speakerField(monologue.speaker, diarize) });
         }
       } else if (el.type === "punct" && typeof el.value === "string") {
         const punct = el.value.trim();
@@ -76,7 +100,7 @@ function extractWords(monologues: z.infer<typeof Transcript>["monologues"]): Tim
 
 export async function transcribeRevAI(
   input: AudioInput,
-  config: { apiKey: string; model?: string; baseUrl?: string },
+  config: HostedProviderConfig & { diarize?: boolean },
   limits: RevAILimits = {},
 ): Promise<EngineOutput> {
   const provider = "revai";
@@ -90,8 +114,10 @@ export async function transcribeRevAI(
   const audio = await readFile(input.wavPath);
   const form = new FormData();
   form.append("media", new Blob([new Uint8Array(audio)], { type: "audio/wav" }), "audio.wav");
-  if (model) {
-    form.append("options", JSON.stringify({ transcriber: model }));
+  if (model || config.language) {
+    // Rev.ai expects the ISO 639-3 code for Mandarin.
+    const language = config.language === "zh" ? "cmn" : config.language;
+    form.append("options", JSON.stringify({ transcriber: model, language }));
   }
 
   const created = Job.safeParse(
@@ -111,15 +137,18 @@ export async function transcribeRevAI(
   const clock = new AbortController();
   const timer = setTimeout(() => clock.abort(), timeoutMs);
   const pollSignal = input.signal ? AbortSignal.any([input.signal, clock.signal]) : clock.signal;
+  const pollFailures = { count: 0 };
   try {
     while (job.status !== "transcribed") {
-      if (job.status === "failed") throw new ProviderError(provider, undefined, "the provider reported an error for this audio");
+      if (job.status === "failed") throw new ProviderError(provider, undefined, revaiFailureMessage(job.failure));
       if (clock.signal.aborted || Date.now() - started >= timeoutMs) {
         throw new ProviderError(provider, undefined, "timed out waiting for the transcript");
       }
       try {
         await sleep(pollMs, pollSignal);
-        const next = Job.safeParse(await requestJson(provider, jobUrl, { headers: auth }, pollSignal));
+        const raw = await tryPollJson(provider, jobUrl, { headers: auth }, pollSignal, pollFailures);
+        if (raw === null) continue;
+        const next = Job.safeParse(raw);
         if (!next.success) throw new ProviderError(provider, 200, "unexpected answer shape");
         job = next.data;
       } catch (err) {
@@ -144,11 +173,12 @@ export async function transcribeRevAI(
   );
   if (!transcript.success) throw new ProviderError(provider, 200, "unexpected answer shape");
 
-  const words = extractWords(transcript.data.monologues);
+  // Rev.ai diarizes by default; retain its labels only when requested.
+  const words = extractWords(transcript.data.monologues, config.diarize);
   input.onProgress?.(1);
   return {
-    segments: toTimeline(groupWordsIntoSegments(words)),
-    language: job.language || undefined,
+    segments: toTimeline(groupWordsForLanguage(words, config.language || job.language), input.info.durationSec),
+    language: config.language ?? languageCode(job.language),
     engine: `revai${model ? `:${model}` : ""}`,
     gaps: [],
   };

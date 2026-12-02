@@ -93,6 +93,9 @@ mod webview_scale;
 mod upload;
 mod recording_files;
 mod local;
+// Meeting notes: the call's two tracks, who said what, and notes from the
+// user's own model provider.
+mod meetings;
 
 // Phase 5 polish — cursor + click track sidecar (for click
 // auto-zoom). `cursor_track` does the live capture, `zoom_segments`
@@ -145,6 +148,16 @@ use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use tauri_plugin_store::StoreExt;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+
+/// Describe a missing native operation in the error returned to the webview.
+fn unsupported_on_this_platform(operation: &str) -> String {
+    let platform = if cfg!(target_os = "linux") {
+        "Linux"
+    } else {
+        std::env::consts::OS
+    };
+    format!("{operation} is not supported on {platform} yet.")
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -274,7 +287,7 @@ pub fn run() {
             camera_effects::get_camera_effects,
             camera_effects::set_camera_effects,
             camera_effects::import_camera_background,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
             camera_effects::read_camera_background,
             recorder_actions::get_recorder_shortcuts,
             recorder_actions::set_recorder_shortcut,
@@ -312,6 +325,15 @@ pub fn run() {
             learned_toast::undo_learned_words,
             #[cfg(target_os = "macos")]
             learned_toast::close_learned_toast,
+            meetings::get_meeting_settings,
+            meetings::set_meeting_settings,
+            meetings::get_meeting,
+            meetings::rename_meeting_speaker,
+            meetings::set_meeting_action_done,
+            meetings::redo_meeting,
+            meetings::meeting_markdown,
+            meetings::get_meeting_offer,
+            meetings::answer_meeting_offer,
             transcription_models::get_transcription_settings,
             transcription_models::set_transcription_engine,
             transcription_models::download_transcription_model,
@@ -380,16 +402,24 @@ pub fn run() {
             local::list_local_recordings,
             local::retry_local_recording,
             local::open_local_recording,
+            local::open_local_recordings_folder,
             local::viewer::read_local_recording,
             local::viewer::show_local_viewer,
             local::viewer::reveal_local_recording_file,
+            local::library::list_local_library,
+            local::library::show_local_library,
+            local::library::save_local_recording_video,
+            local::library::export_local_recording_zip,
             local::delete_local_recording,
             local::set_local_recording_kept,
+            local::rename_local_recording,
+            local::set_local_retention_days,
             local::settings::get_local_settings,
             local::settings::save_local_settings,
             local::settings::local_model_status,
             local::settings::download_local_model,
             local::settings::cancel_local_model_download,
+            local::settings::remove_local_model,
             commands::stop_recording,
             commands::pause_recording,
             commands::resume_recording,
@@ -492,6 +522,11 @@ pub fn run() {
             // The default transcription model downloads by itself once,
             // in the background. Official app on macOS and Windows.
             transcription_models::spawn_auto_download(app.handle().clone());
+            // Clipy Local on Windows: its own chosen model downloads by
+            // itself too, so the first recording gets a transcript.
+            local::settings::spawn_model_setup(app.handle().clone());
+            // Offers to record when a call starts (meeting notes on).
+            meetings::start_detection(app.handle());
 
             // Before the tray: its first menu is built in the saved language.
             i18n::load_persisted(app.handle());

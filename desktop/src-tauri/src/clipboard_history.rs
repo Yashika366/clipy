@@ -361,14 +361,16 @@ fn trim(entries: &mut Vec<ClipEntry>, now_ms: i64) {
         }
         // An image past the budget goes on its own and takes no slot, so the
         // text items behind it are not dropped early.
+        let mut image_after = image_bytes;
         if let Some(image) = &e.image {
-            image_bytes += image.bytes;
-            let first = std::mem::replace(&mut first_image, false);
-            if !first && image_bytes > MAX_IMAGE_BYTES_TOTAL {
+            image_after += image.bytes;
+            if !first_image && image_after > MAX_IMAGE_BYTES_TOTAL {
                 return false;
             }
+            first_image = false;
         }
         text_bytes = text_after;
+        image_bytes = image_after;
         kept += 1;
         true
     });
@@ -1821,16 +1823,24 @@ mod tests {
         history.record("kept".into(), None);
         let reloaded = ClipboardHistory::load(Some(path), true);
         assert_eq!(texts(&reloaded.snapshot()), ["kept"]);
-        // A failed write leaves the entries in place.
-        let blocked = ClipboardHistory::load(Some(dir.path().join("missing").join("x").join(FILE_NAME)), true);
-        blocked.entries.lock().push(ClipEntry { id: 1, text: "kept".into(), image: None, favorite: false, copied_at: 0 });
-        std::fs::write(dir.path().join("missing"), b"not a directory").unwrap();
-        assert!(blocked.remove(1).is_err());
-        assert_eq!(texts(&blocked.snapshot()), ["kept"]);
         reloaded.clear().unwrap();
         assert!(reloaded.snapshot().is_empty());
         // Cleared means the file is gone, not an empty list left on disk.
         assert!(!dir.path().join(FILE_NAME).exists());
+    }
+
+    #[test]
+    fn failed_removal_keeps_the_entry_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let history = ClipboardHistory::load(Some(path.clone()), true);
+        history.record("kept".into(), None);
+        let id = history.snapshot()[0].id;
+        // Removing a directory as a file fails on both Windows and Unix.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(history.remove(id).is_err());
+        assert_eq!(texts(&history.snapshot()), ["kept"]);
     }
 
     fn picture(seed: u8, width: u32, height: u32) -> image::RgbaImage {
@@ -1976,6 +1986,18 @@ mod tests {
         push_entry(&mut entries, String::new(), Some(image_info("huge", MAX_IMAGE_BYTES_TOTAL * 2)), 5);
         let hashes: Vec<_> = entries.iter().filter_map(|e| e.image.as_ref()).map(|i| i.hash.as_str()).collect();
         assert_eq!(hashes, ["huge"]);
+    }
+
+    #[test]
+    fn an_image_dropped_for_the_disk_budget_does_not_take_older_ones_with_it() {
+        let mut entries = Vec::new();
+        push_entry(&mut entries, String::new(), Some(image_info("old", MAX_IMAGE_BYTES_TOTAL / 10)), 1);
+        push_entry(&mut entries, String::new(), Some(image_info("big", MAX_IMAGE_BYTES_TOTAL / 4 * 3)), 2);
+        push_entry(&mut entries, String::new(), Some(image_info("new", MAX_IMAGE_BYTES_TOTAL / 2)), 3);
+        // "new" and "big" together are over the budget, so "big" goes. "new"
+        // and "old" together use 60% of it, so "old" stays.
+        let hashes: Vec<_> = entries.iter().filter_map(|e| e.image.as_ref()).map(|i| i.hash.as_str()).collect();
+        assert_eq!(hashes, ["new", "old"]);
     }
 
     #[test]

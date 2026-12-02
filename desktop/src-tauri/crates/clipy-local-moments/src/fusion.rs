@@ -23,7 +23,6 @@ const STANDALONE_FLARE_MIN_MS: f64 = 400.0;
 /// Sanity bound on gesture moments (flares and drawings).
 const ANNOTATION_MOMENTS_CEILING: usize = 200;
 const MAX_STANDALONE_FLARES: usize = ANNOTATION_MOMENTS_CEILING;
-const FLARE_SAMPLE_MAX_GAP_MS: f64 = 1_000.0;
 /// A flare's frame is taken this long before the release, while it is still painted.
 const FLARE_TRAIL_LEAD_MS: f64 = 120.0;
 const STANDALONE_HOVER_MIN_MS: f64 = 2_000.0;
@@ -94,10 +93,13 @@ fn with_clicked_label(caption: &str, label: Option<&str>) -> String {
 }
 
 /// Globally best-first click to cue assignment.
-fn assign_clicks<'a>(deixis: &[Cue], clicks: &'a [ClickCluster]) -> Vec<Option<&'a ClickCluster>> {
+fn assign_clicks<'a>(
+    deixis: &[Cue],
+    clicks: impl IntoIterator<Item = &'a ClickCluster>,
+) -> Vec<Option<&'a ClickCluster>> {
     let mut pairs: Vec<(usize, &ClickCluster, f64)> = Vec::new();
-    for (cue_index, cue) in deixis.iter().enumerate() {
-        for click in clicks {
+    for click in clicks {
+        for (cue_index, cue) in deixis.iter().enumerate() {
             let delta = click.t_ms - cue.t_ms;
             if !(-FUSE_BEFORE_MS..=FUSE_AFTER_MS).contains(&delta) {
                 continue;
@@ -267,9 +269,19 @@ fn saying_suffix(narration: &str) -> String {
     )
 }
 
+/// Screenshot instant for a flare, rounded to the extracted frame millisecond.
+fn flare_frame_ms(flare: &Span, duration_ms: f64) -> f64 {
+    js::round(
+        flare
+            .start_ms
+            .max(flare.end_ms - FLARE_TRAIL_LEAD_MS)
+            .min(duration_ms),
+    )
+}
+
+/// Pointer position at the flare's screenshot instant: never read a move recorded after the frame.
 fn flare_position(moves: &[Point], at_ms: f64) -> Option<(f64, f64)> {
-    cursor_position_at(moves, at_ms, FLARE_SAMPLE_MAX_GAP_MS)
-        .or_else(|| cursor_position_before(moves, at_ms))
+    cursor_position_before(moves, at_ms)
 }
 
 pub(crate) fn fuse(input: &FuseInput) -> Vec<FusedMoment> {
@@ -283,7 +295,10 @@ pub(crate) fn fuse(input: &FuseInput) -> Vec<FusedMoment> {
         normalize_at,
         ..
     } = *input;
-    let click_by_cue = assign_clicks(deixis, clicks);
+    let visible_clicks = clicks
+        .iter()
+        .filter(|click| normalize_at(click.x, click.y, click.t_ms).is_some());
+    let click_by_cue = assign_clicks(deixis, visible_clicks);
     let used_clicks: Vec<f64> = click_by_cue.iter().flatten().map(|c| c.t_ms).collect();
     let mut used_dwells: Vec<f64> = Vec::new();
     let annotations = group_drawings(input.strokes);
@@ -305,7 +320,7 @@ pub(crate) fn fuse(input: &FuseInput) -> Vec<FusedMoment> {
             }
         }
         let best = best?;
-        let at_ms = best.start_ms.max(best.end_ms - FLARE_TRAIL_LEAD_MS);
+        let at_ms = flare_frame_ms(best, duration_ms);
         let (px, py) = flare_position(moves, at_ms)?;
         let (x, y) = normalize_at(px, py, at_ms)?;
         Some((*best, at_ms, x, y))
@@ -410,10 +425,7 @@ pub(crate) fn fuse(input: &FuseInput) -> Vec<FusedMoment> {
     });
     standalone_flares.truncate(flare_budget);
     for flare in standalone_flares {
-        let at_ms = flare
-            .start_ms
-            .max(flare.end_ms - FLARE_TRAIL_LEAD_MS)
-            .min(duration_ms);
+        let at_ms = flare_frame_ms(flare, duration_ms);
         let Some((px, py)) = flare_position(moves, at_ms) else {
             continue;
         };
@@ -431,7 +443,7 @@ pub(crate) fn fuse(input: &FuseInput) -> Vec<FusedMoment> {
             ),
             x: Some(x),
             y: Some(y),
-            frame_at_ms: js::round(at_ms),
+            frame_at_ms: at_ms,
         });
     }
 
@@ -460,16 +472,14 @@ pub(crate) fn fuse(input: &FuseInput) -> Vec<FusedMoment> {
     }
 
     let click_budget = budget_for(&moments, MAX_STANDALONE_CLICKS);
-    let mut standalone_clicks: Vec<&ClickCluster> = clicks
+    let mut standalone_clicks: Vec<_> = clicks
         .iter()
         .filter(|c| !contains(&used_clicks, c.t_ms))
+        .filter_map(|c| normalize_at(c.x, c.y, c.t_ms).map(|coords| (c, coords)))
         .collect();
-    standalone_clicks.sort_by(|a, b| b.count.cmp(&a.count).then(cmp(a.t_ms, b.t_ms)));
+    standalone_clicks.sort_by(|(a, _), (b, _)| b.count.cmp(&a.count).then(cmp(a.t_ms, b.t_ms)));
     standalone_clicks.truncate(click_budget);
-    for click in standalone_clicks {
-        let Some((x, y)) = normalize_at(click.x, click.y, click.t_ms) else {
-            continue;
-        };
+    for (click, (x, y)) in standalone_clicks {
         let target = click
             .label
             .as_ref()
